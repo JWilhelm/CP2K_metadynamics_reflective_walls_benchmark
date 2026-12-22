@@ -3,6 +3,8 @@
 
 The collective variable is an O-O, N-N, O-H or Na-Cl distance, an angle or a torsion. One or two walls act on it. In some systems an
 atom of the collective variable is fixed. In the controls no wall is reflective. Every system is run with 1, 2 and 4 MPI ranks.
+collision_*: atoms without any forces that hit a wall once; the velocities are printed in every step (check_collisions.py).
+energy_*: NVE runs of 500 fs with atoms of different masses that hit the walls several times (check_energy.py).
 """
 from pathlib import Path
 
@@ -163,25 +165,92 @@ CONTROLS = {
 }
 
 
-def motion(c):
+# --- one collision without forces: velocity of the collective variable and kinetic energy before and after ---
+def free_atoms(names, positions, velocities, colvar):
+    """Atoms without forces, positions in Angstrom, velocities in atomic units"""
+    kinds = sorted(set(names))
+    pairs = [(a, b, 0.0, 1.0) for k, a in enumerate(kinds) for b in kinds[k:]]
+    coordinates = "".join(f"      {name} {x} {y} {z}\n" for name, (x, y, z) in zip(names, positions))
+    extra = "    &TOPOLOGY\n      CONN_FILE_FORMAT OFF\n    &END TOPOLOGY\n    &VELOCITY\n"
+    extra += "".join(f"      {x} {y} {z}\n" for x, y, z in velocities) + "    &END VELOCITY\n"
+    return force_eval("FIST", mm(charges([(kind, 0.0) for kind in kinds]) + lennard_jones(pairs, 9.0), NO_EWALD)
+                      + subsys(20.0, coordinates, extra + colvar))
+
+
+def difference_of_distances():
+    """d(1,2) - d(2,3): atom 2 occurs in both distances"""
+    parts = "".join(f"        &COLVAR\n          &DISTANCE\n            ATOMS {a}\n          &END DISTANCE\n        &END COLVAR\n" for a in ("1 2", "2 3"))
+    return ("    &COLVAR\n      &COMBINE_COLVAR\n        ERROR_LIMIT 1.0E-9\n        FUNCTION CV1-CV2\n        VARIABLES CV1 CV2\n" + parts
+            + "      &END COMBINE_COLVAR\n    &END COLVAR\n")
+
+
+PAIR = colvar("DISTANCE", "1 2")
+V_PAIR = [(0.0003, 0.0, 0.0), (0.0010, 0.0, 0.0)]
+DIAGONAL = [(0.0, 0.0, 0.0), (2.0, 2.0, 0.0)]  # distance 2.8284 Angstrom
+BENT = [(0.95, 0.0, 0.0), (0.0, 0.0, 0.0), (-0.24, 0.92, 0.0)]
+V_BENT = [(0.0004, -0.0009, 0.0002), (0.0002, 0.0003, -0.0001), (-0.0010, -0.0005, 0.0003)]
+COLLISIONS = {
+    "collision_na_cl_fixed_y": case(free_atoms(["Na", "Cl"], DIAGONAL, V_PAIR, PAIR), walls({"PLUS": 2.85}), fixed("1", "Y"), [1], "y"),
+    "collision_na_cl": case(free_atoms(["Na", "Cl"], DIAGONAL, V_PAIR, PAIR), walls({"PLUS": 2.85})),
+    "collision_na_cl_starts_behind_wall": case(free_atoms(["Na", "Cl"], DIAGONAL, V_PAIR, PAIR), walls({"PLUS": 2.80})),
+    "collision_na_cl_wall_below": case(free_atoms(["Na", "Cl"], DIAGONAL, V_PAIR[::-1], PAIR), walls({"MINUS": 2.80})),
+    "collision_h_i": case(free_atoms(["H", "I"], DIAGONAL, V_PAIR, PAIR), walls({"PLUS": 2.85})),
+    "collision_equal_masses_na_na": case(free_atoms(["Na", "Na"], DIAGONAL, V_PAIR, PAIR), walls({"PLUS": 2.85})),
+    "collision_angle_h_o_h": case(free_atoms(["H", "O", "H"], BENT, V_BENT, colvar("ANGLE", "1 2 3")), walls({"PLUS": 106.0}, "deg")),
+    "collision_difference_of_distances_h_o_cl": case(free_atoms(["H", "O", "Cl"], BENT, V_BENT, difference_of_distances()), walls({"PLUS": 0.01})),
+}
+for name, c in COLLISIONS.items():
+    c["velocities"] = V_BENT if "angle" in name or "difference" in name else V_PAIR[::-1] if name.endswith("below") else V_PAIR
+# --- NVE runs with different masses, several hits; rigid molecules and the core-shell model are listed as well ---
+RIGID = "    &G3X3\n      ATOMS 1 2 3\n      DISTANCES [angstrom] 1.0 1.0 1.633\n      MOLECULE 1\n    &END G3X3\n"
+CORE_SHELL = ("      &SHELL Cl\n        CORE_CHARGE 1.0\n        MASS_FRACTION 0.1\n        SHELL_CHARGE -2.0\n        SPRING [eV*angstrom^-2] 70.0\n"
+              "      &END SHELL\n")
+WALLS = {"energy_water_hoh_angle": ({"PLUS": 110.0}, "deg"), "energy_xtb_dimer_torsion": ({"MINUS": -120.0, "PLUS": 120.0}, "deg"),
+         "energy_ion_pair": ({"MINUS": 2.4, "PLUS": 2.9}, "angstrom"), "energy_ion_pair_fixed_cl": ({"MINUS": 2.4, "PLUS": 2.9}, "angstrom"),
+         "energy_ion_pair_core_shell_cl": ({"MINUS": 2.4, "PLUS": 2.9}, "angstrom"),
+         "energy_ion_pair_core_shell_na_cl": ({"MINUS": 2.4, "PLUS": 2.9}, "angstrom"),
+         "energy_water_oh_two_walls": ({"MINUS": 3.1, "PLUS": 3.4}, "angstrom"), "energy_water_oo_two_walls": (BOTH, "angstrom"),
+         "energy_rigid_water_oh_two_walls": ({"MINUS": 3.1, "PLUS": 3.4}, "angstrom")}
+ENERGY = {
+    "energy_ion_pair": case(ion_pair(PAIR), walls(*WALLS["energy_ion_pair"])),
+    "energy_ion_pair_fixed_cl": case(ion_pair(PAIR), walls(*WALLS["energy_ion_pair_fixed_cl"]), fixed("2"), [2], "xyz"),
+    "energy_ion_pair_core_shell_cl": case(ion_pair(PAIR).replace("      &CHARGE\n        ATOM Cl\n        CHARGE -1.0\n      &END CHARGE\n", "")
+                                          .replace("      &SPLINE\n", CORE_SHELL + "      &SPLINE\n"), walls(*WALLS["energy_ion_pair_core_shell_cl"])),
+    "energy_ion_pair_core_shell_na_cl": case(ion_pair(PAIR).replace(charges([("Na", 1.0), ("Cl", -1.0)]), "").replace(
+        "      &SPLINE\n", CORE_SHELL + CORE_SHELL.replace("SHELL Cl", "SHELL Na").replace("CHARGE -2.0", "CHARGE 2.0").replace("CORE_CHARGE 1.0", "CORE_CHARGE -1.0")
+        + "      &SPLINE\n"), walls(*WALLS["energy_ion_pair_core_shell_na_cl"])),
+    "energy_water_oh_two_walls": case(water(OH), walls(*WALLS["energy_water_oh_two_walls"])),
+    "energy_water_hoh_angle": case(water(HOH), walls(*WALLS["energy_water_hoh_angle"])),
+    "energy_xtb_dimer_torsion": case(xtb_dimer(HOOH), walls(*WALLS["energy_xtb_dimer_torsion"])),
+    "energy_water_oo_two_walls": case(water(OO), walls(*WALLS["energy_water_oo_two_walls"])),
+    "energy_rigid_water_oh_two_walls": case(water(OH), walls(*WALLS["energy_rigid_water_oh_two_walls"]), "    CONSTRAINT_INIT T\n    SHAKE_TOLERANCE 1.0E-10\n" + RIGID),
+}
+for name, c in ENERGY.items():
+    c["walls"], c["unit"] = WALLS[name]
+LONG_RUN = 2000  # MD steps
+
+
+def motion(c, steps=N_STEPS, interval=PRINT_INTERVAL, unit=""):
     text = "&MOTION\n"
     if c["constraints"]:
         text += f"  &CONSTRAINT\n{c['constraints']}  &END CONSTRAINT\n"
     text += c["bias"]
-    text += f"  &MD\n    ENSEMBLE {'NVT' if c['nvt'] else 'NVE'}\n    STEPS {N_STEPS}\n    TEMPERATURE 300\n    TIMESTEP {TIME_STEP}\n"
+    text += f"  &MD\n    ENSEMBLE {'NVT' if c['nvt'] else 'NVE'}\n    STEPS {steps}\n    TEMPERATURE 300\n    TIMESTEP {TIME_STEP}\n"
     text += (NVT if c["nvt"] else "") + "  &END MD\n"
     text += "  &PRINT\n    &RESTART OFF\n    &END RESTART\n    &RESTART_HISTORY OFF\n    &END RESTART_HISTORY\n"
     for name in ("TRAJECTORY", "VELOCITIES"):
-        text += f"    &{name} ON\n      FORMAT XYZ\n      &EACH\n        MD {PRINT_INTERVAL}\n      &END EACH\n    &END {name}\n"
+        text += f"    &{name} ON\n      FORMAT XYZ\n{unit if name == 'VELOCITIES' else ''}      &EACH\n        MD {interval}\n      &END EACH\n    &END {name}\n"
     return text + "  &END PRINT\n&END MOTION\n"
 
 
 def main():
-    for name, c in {**SYSTEMS, **CONTROLS}.items():
+    options = {**{name: {} for name in (*SYSTEMS, *CONTROLS)}, **{name: {"steps": LONG_RUN, "interval": 100} for name in ENERGY},
+               **{name: {"steps": 40, "interval": 1, "unit": "      UNIT m*s^-1\n"} for name in COLLISIONS}}
+    for name, c in {**SYSTEMS, **CONTROLS, **COLLISIONS, **ENERGY}.items():
         folder = HERE / "inputs" / name
         folder.mkdir(parents=True, exist_ok=True)
         text = "&GLOBAL\n  PRINT_LEVEL LOW\n  PROJECT run\n  RUN_TYPE MD\n&END GLOBAL\n\n"
-        (folder / "run.inp").write_text(text + motion(c) + "\n" + c["evaluation"])
+        (folder / "run.inp").write_text(text + motion(c, **options[name]) + "\n" + c["evaluation"])
 
 
 if __name__ == "__main__":
